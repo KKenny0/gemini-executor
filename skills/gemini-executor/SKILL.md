@@ -9,20 +9,20 @@ description: >-
 
 # Gemini Executor
 
-Run Antigravity CLI (`agy`) non-interactively in headless print mode as a bounded execution worker with `--effort high` by default. The orchestrator (such as Antigravity App, Codex, or Claude Code) owns scoping, permission policy, and independent verification; `agy` owns isolated execution inside the granted boundary. Always deny `command(agy)` via session-only `--settings` so worker sessions never recurse into `agy`.
+Run Antigravity CLI (`agy`) non-interactively in headless print mode as a bounded execution worker with `--effort high` by default. The orchestrator (Antigravity App, Codex, or Claude Code) owns scoping, permission policy, and independent verification; `agy` owns isolated execution inside the granted boundary. Never invoke this skill from inside an `agy -p` worker session, and always deny `command(agy)` and `command(regex:.*/agy)` via session-only `--settings`.
 
 ## Workflow
 
-1. **Scope**: Define `target_dir` (defaulting to the current workspace root), task objective, editable file boundary (or read-only scope), dispatch mode, any `--model` / `--effort` override, and the exact verification command (or clean-tree check for read-only tasks).
-   - *Done when*: Target directory, allowed paths, permission mode, and pass/fail check are explicit in the brief.
-2. **Dispatch**: Write the brief to a temporary file outside tracked source directories (e.g., `/tmp/`). Run `agy` from `$target_dir` on the host (outside any enclosing OS sandbox so `agy` can authenticate and launch its own sandbox) with `--print="$(cat "$brief_path")"`, `--disable-slash-commands`, `--effort high`, `--output-format json`, `--print-timeout 15m`, and session-only `--settings` denying `command(agy)`. Capture `stdout` to `$out_path` and `stderr` to `$err_path`.
-   - *Done when*: The `agy` process exits and both `$out_path` and `$err_path` are captured.
-3. **Verify**: Check exit status `0`, confirm `.status == "SUCCESS"` and `.finished_reason == null` in `$out_path`, and inspect `$err_path` for headless soft-deny or mode-downgrade warnings (`agy -p` exits `0` even when an unapproved tool call is soft-denied). Then inspect the workspace directly:
-   - *Edit tasks*: Check `git status` and `git diff` (or inspect files directly outside Git) and run the verification command yourself in `$target_dir`.
-   - *Read-only tasks*: Confirm `git status --porcelain` (or target directory state) is unchanged.
-   - *Done when*: No soft-deny/truncation occurred, every modified file is accounted for within scope (or zero files changed for read-only), and the verification command passes after the final edit.
-4. **Resume or Clean Up**: When verification reveals gaps, extract `conv_id=$(jq -r '.conversation_id' "$out_path")` and continue that exact session from `$target_dir` with `--conversation "$conv_id"` (never rely on `-c` / `--continue`), passing the same mode and `--settings` flags plus exact failure evidence, then repeat Step 3. Remove all temporary brief, settings, output, and error files (and any temporary `git worktree`) before reporting completion. Optionally prune the finished worker conversation with `agy conversations clean -y "$conv_id"`.
-   - *Done when*: Target directory contains only intended changes, temporary files/worktrees are removed, and all checks pass.
+1. **Scope**: Define `target_dir` (defaulting to the current workspace root), task objective, editable file boundary (or read-only scope), any `--model` / `--effort` override, and the exact verification command (or clean-tree check for read-only tasks). Record a pre-dispatch `git status --porcelain` baseline if the tree already has uncommitted edits. Include two headless rules in every brief: *do not pause to ask confirmation*, and *if an offline sandbox blocks a command, report the exact error instead of looping*.
+   - *Done when*: Target directory, allowed paths, headless rules, baseline state, and pass/fail check are explicit in the brief.
+2. **Dispatch**: Create an isolated per-run directory (`run_dir=$(mktemp -d "${TMPDIR:-/tmp}/agy-exec.XXXXXX")`) and write `$run_dir/brief.md` (and `$run_dir/ro.json` for read-only runs). Run `agy` on the host (outside any enclosing OS sandbox so `agy` can authenticate and start its own sandbox; keep prep, `jq` parsing, and verification in separate steps). Mount `$run_dir` with `--add-dir "$run_dir"` and pass `--print="Read and execute $run_dir/brief.md"` (avoids `ARG_MAX` and `$(...)` command-substitution breaks in outer prefix-matching rules), along with `--disable-slash-commands`, `--sandbox`, `--effort high`, `--output-format json`, and `--print-timeout 10m` (align outer tool timeout above `--print-timeout`, or run asynchronously; raise to `15m` for slow deep-reasoning models like Carbon High). Capture `stdout` to `$run_dir/out-1.json` and `stderr` to `$run_dir/err-1.txt`.
+   - *Done when*: The `agy` process exits and its exit status, `out-1.json`, and `err-1.txt` are captured.
+3. **Verify**: Check exit status `0`, confirm `.status == "SUCCESS"` and `.finished_reason == null` in `$run_dir/out-1.json`, read the worker answer via `jq -r '.response // empty' "$run_dir/out-1.json"`, and inspect `$run_dir/err-1.txt` for mode-downgrade warnings or fatal errors. Then verify the workspace directly against the pre-dispatch baseline:
+   - *Edit tasks*: Check `git status` and `git diff` (or inspect files outside Git), revert or remediate any out-of-scope edits, confirm no unexpected soft-deny blocked the objective, and run the verification command yourself in `$target_dir`.
+   - *Read-only tasks*: Confirm `git status --porcelain` matches the pre-dispatch baseline (soft-denies on non-allowlisted shell commands are expected in read-only mode and do not fail verification if `.response` answered the brief).
+   - *Done when*: Status is `SUCCESS` without truncation or mode downgrade, every change matches scope (or matches baseline for read-only), and the verification command passes after the final edit.
+4. **Resume or Clean Up**: When verification reveals gaps (cap at 2 follow-up turns before escalating), extract `conv_id=$(jq -er '.conversation_id // empty' "$run_dir/out-1.json")` and continue that exact session via `--conversation "$conv_id"` (never rely on `-c` / `--continue`), writing `$run_dir/delta-2.md` and capturing `$run_dir/out-2.json` / `$run_dir/err-2.txt` so earlier turn logs stay intact, then repeat Step 3. Remove `$run_dir` (and any temporary `git worktree`) before reporting completion. Optionally delete the finished worker conversation with `[ -n "$conv_id" ] && agy conversations clean -y "$conv_id"`.
+   - *Done when*: Target directory contains only intended changes, `$run_dir` and temporary worktrees are removed, and all checks pass.
 
 ## Dispatch Modes
 
@@ -30,67 +30,76 @@ Default to `--effort high` without pinning `--model` (inheriting `agy`'s configu
 
 | Task shape | Flags / session `--settings` |
 | --- | --- |
-| Single-task directory edits | `--mode=accept-edits --sandbox --settings '{"toolPermission":"proceed-in-sandbox","permissions":{"deny":["command(agy)"]}}'` |
-| Read-only analysis with read-only shell | `--settings "$ro_settings"` (see Read-Only invocation below; hard-blocks writes and soft-denies non-allowlisted commands) |
+| Single-task directory edits | `--mode=accept-edits --sandbox --settings '{"toolPermission":"proceed-in-sandbox","permissions":{"deny":["command(agy)","command(regex:.*/agy)"]}}'` |
+| Read-only analysis with read-only shell | `--sandbox --settings "$run_dir/ro.json"` (guardrail for trusted repos; for untrusted repos or strict zero-touch guarantees, run inside a disposable `git worktree --detach`) |
 | Model or effort override | `--model <slug>` (verify via `agy models`); omit `--effort high` when `<slug>` encodes an effort suffix or uses a fixed-effort model |
-| Extra directories in workspace | `--add-dir "$extra_dir"` (repeatable) |
-| Concurrent edits on same Git repo | Create `git worktree add "$wt_dir" -b "$branch"` first, then dispatch inside `$wt_dir` |
-| Scoped unsandboxed command grant | Add exact `command(...)` (or `unsandboxed(...)` on enterprise accounts) entries to `--settings` `permissions.allow`; use `--dangerously-skip-permissions` only when explicitly authorized in an isolated environment (keep `deny: ["command(agy)"]`) |
-| Structured machine-readable return | `--json-schema <schema.json>` (read `.structured_output` from `$out_path`) |
-| Event-level execution trace | `--output-format stream-json` |
+| Extra workspace directories | `--add-dir "$extra_dir"` (repeatable) |
+| Concurrent edits on same Git repo | Create `git worktree add "$wt_dir" -b "$branch"` first, then dispatch in `$wt_dir` |
+| Scoped unsandboxed command grant | Add exact `command(...)` (or `unsandboxed(...)` on enterprise accounts) entries to `--settings` `permissions.allow` |
+| Structured machine-readable return | `--json-schema <schema.json>` (read `.structured_output` from `$run_dir/out-1.json`) |
+| Event-level execution trace | `--output-format stream-json` (emits NDJSON lines, not a single JSON object; extract `conversation_id` from `select(.event=="init")` and final payload from `select(.event=="result")`) |
 
 ## Shell Invocation (`zsh` / `bash`)
 
-Edit task (`--print=` prevents flag-parsing collisions if the brief starts with `-`; `--disable-slash-commands` prevents `/` prompts from triggering slash commands):
+Create a per-run directory first (inside your normal shell, separate from the unsandboxed `agy` call) and write `$run_dir/brief.md`:
 
 ```zsh
-(cd "$target_dir" && agy \
-  --print="$(cat "$brief_path")" \
-  --disable-slash-commands \
-  --mode=accept-edits --sandbox --effort high \
-  --output-format json --print-timeout 15m \
-  --settings '{"toolPermission":"proceed-in-sandbox","permissions":{"deny":["command(agy)"]}}' \
-  > "$out_path" 2> "$err_path")
+run_dir=$(mktemp -d "${TMPDIR:-/tmp}/agy-exec.XXXXXX")
 ```
 
-Read-only analysis allowing read-only shell inspection (runs in `default` + `request-review` inside the sandbox so unallowlisted commands soft-deny in headless mode, while `deny` hard-blocks all file writes and `agy` recursion; still verify clean `git status` afterward):
+Edit task (run directly when already in `$target_dir`; prefix with `cd "$target_dir" &&` only when switching directories—avoid subshell `(` and `$(...)` to preserve outer `command(agy)` prefix matching):
 
 ```zsh
-cat > "$ro_settings" <<'JSON'
+cd "$target_dir" && agy \
+  --add-dir "$run_dir" \
+  --print="Read and execute $run_dir/brief.md" \
+  --disable-slash-commands \
+  --mode=accept-edits --sandbox --effort high \
+  --output-format json --print-timeout 10m \
+  --settings '{"toolPermission":"proceed-in-sandbox","permissions":{"deny":["command(agy)","command(regex:.*/agy)"]}}' \
+  > "$run_dir/out-1.json" 2> "$run_dir/err-1.txt"
+```
+
+Read-only analysis allowing read-only shell inspection (omits `--mode` because `--mode=default` is invalid in `agy`; `"agentMode": ""` + `request-review` keeps default mode so unallowlisted commands soft-deny, while `write_file(*)` blocks all built-in file edits; omits `find` and `rg` since built-in search tools cover them without `-exec`/`--pre` risks):
+
+```zsh
+cat > "$run_dir/ro.json" <<'JSON'
 {
   "agentMode": "",
   "toolPermission": "request-review",
   "enableTerminalSandbox": true,
   "permissions": {
-    "deny": ["write_file(*)", "command(agy)"],
+    "deny": ["write_file(*)", "command(agy)", "command(regex:.*/agy)"],
     "allow": [
       "command(git status)", "command(git diff)", "command(git log)",
       "command(git show)", "command(git blame)", "command(git rev-parse)",
-      "command(rg)", "command(find)", "command(ls)", "command(wc)"
+      "command(ls)", "command(wc)"
     ]
   }
 }
 JSON
 
-(cd "$target_dir" && agy \
-  --print="$(cat "$brief_path")" \
+cd "$target_dir" && agy \
+  --add-dir "$run_dir" \
+  --print="Read and execute $run_dir/brief.md" \
   --disable-slash-commands \
-  --effort high \
-  --output-format json --print-timeout 15m \
-  --settings "$ro_settings" \
-  > "$out_path" 2> "$err_path")
+  --sandbox --effort high \
+  --output-format json --print-timeout 10m \
+  --settings "$run_dir/ro.json" \
+  > "$run_dir/out-1.json" 2> "$run_dir/err-1.txt"
 ```
 
-Follow-up iteration on the exact worker session:
+Follow-up iteration on the exact worker session (write `$run_dir/delta-2.md` first, capture to `out-2.json` / `err-2.txt`):
 
 ```zsh
-conv_id=$(jq -r '.conversation_id' "$out_path")
-(cd "$target_dir" && agy \
+conv_id=$(jq -er '.conversation_id // empty' "$run_dir/out-1.json")
+cd "$target_dir" && agy \
   --conversation "$conv_id" \
-  --print="$(cat "$delta_path")" \
+  --add-dir "$run_dir" \
+  --print="Read and execute $run_dir/delta-2.md" \
   --disable-slash-commands \
   --mode=accept-edits --sandbox --effort high \
-  --output-format json --print-timeout 15m \
-  --settings '{"toolPermission":"proceed-in-sandbox","permissions":{"deny":["command(agy)"]}}' \
-  > "$out_path" 2> "$err_path")
+  --output-format json --print-timeout 10m \
+  --settings '{"toolPermission":"proceed-in-sandbox","permissions":{"deny":["command(agy)","command(regex:.*/agy)"]}}' \
+  > "$run_dir/out-2.json" 2> "$run_dir/err-2.txt"
 ```
