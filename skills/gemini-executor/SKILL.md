@@ -15,7 +15,7 @@ Run Antigravity CLI (`agy`) non-interactively in headless print mode as a bounde
 
 1. **Scope**: Define `target_dir` (defaulting to the current workspace root), task objective, editable file boundary (or read-only scope), any `--model` / `--effort` override, and the exact verification command (or clean-tree check for read-only tasks). Record a pre-dispatch `git status --porcelain` baseline if the tree already has uncommitted edits. Include two headless rules in every brief: *do not pause to ask confirmation*, and *if an offline sandbox blocks a command, report the exact error instead of looping*.
    - *Done when*: Target directory, allowed paths, headless rules, baseline state, and pass/fail check are explicit in the brief.
-2. **Dispatch**: Create an isolated per-run directory (`run_dir=$(mktemp -d "${TMPDIR:-/tmp}/agy-exec.XXXXXX")`) and write `$run_dir/brief.md` (and `$run_dir/ro.json` for read-only runs). Run `agy` on the host (outside any enclosing OS sandbox so `agy` can authenticate and start its own sandbox; keep prep, `jq` parsing, and verification in separate steps). Mount `$run_dir` with `--add-dir "$run_dir"` and pass `--print="Read and execute $run_dir/brief.md"` (avoids `ARG_MAX` and `$(...)` command-substitution breaks in outer prefix-matching rules), along with `--disable-slash-commands`, `--sandbox`, `--effort high`, `--output-format json`, and `--print-timeout 10m` (align outer tool timeout above `--print-timeout`, or run asynchronously; raise to `15m` for slow deep-reasoning models like Carbon High). Capture `stdout` to `$run_dir/out-1.json` and `stderr` to `$run_dir/err-1.txt`.
+2. **Dispatch**: Create an isolated per-run directory (`run_dir=$(mktemp -d "${TMPDIR:-/tmp}/agy-exec.XXXXXX")`) and write `$run_dir/brief.md` (and `$run_dir/ro.json` for read-only runs). Run `agy` on the host (outside any enclosing OS sandbox so `agy` can authenticate and start its own sandbox; keep prep, `jq` parsing, and verification in separate steps). Mount `$run_dir` with `--add-dir "$run_dir"` and pass `--print="Read and execute $run_dir/brief.md"` (avoids `ARG_MAX` and `$(...)` command-substitution breaks in outer prefix-matching rules), along with `--disable-slash-commands`, `--sandbox`, `--effort high`, and `--output-format json`. Omit `--print-timeout` by default so `agy` waits until the turn completes while the orchestrator monitors asynchronously. Capture `stdout` to `$run_dir/out-1.json` and `stderr` to `$run_dir/err-1.txt`.
    - *Done when*: The `agy` process exits and its exit status, `out-1.json`, and `err-1.txt` are captured.
 3. **Verify**: Check exit status `0`, confirm `.status == "SUCCESS"` and `.finished_reason == null` in `$run_dir/out-1.json`, read the worker answer via `jq -r '.response // empty' "$run_dir/out-1.json"`, and inspect `$run_dir/err-1.txt` for mode-downgrade warnings or fatal errors. Then verify the workspace directly against the pre-dispatch baseline:
    - *Edit tasks*: Check `git status` and `git diff` (or inspect files outside Git), revert or remediate any out-of-scope edits, confirm no unexpected soft-deny blocked the objective, and run the verification command yourself in `$target_dir`.
@@ -38,6 +38,7 @@ Default to `--effort high` without pinning `--model` (inheriting `agy`'s configu
 | Scoped unsandboxed command grant | Add exact `command(...)` (or `unsandboxed(...)` on enterprise accounts) entries to `--settings` `permissions.allow` |
 | Structured machine-readable return | `--json-schema <schema.json>` (read `.structured_output` from `$run_dir/out-1.json`) |
 | Event-level execution trace | `--output-format stream-json` (emits NDJSON lines, not a single JSON object; extract `conversation_id` from `select(.event=="init")` and final payload from `select(.event=="result")`) |
+| Hard wall-clock cap (CI / synchronous callers) | `--print-timeout <duration>` (default `0s` waits until completion; omit when monitored asynchronously) |
 
 ## Shell Invocation (`zsh` / `bash`)
 
@@ -55,7 +56,7 @@ cd "$target_dir" && agy \
   --print="Read and execute $run_dir/brief.md" \
   --disable-slash-commands \
   --mode=accept-edits --sandbox --effort high \
-  --output-format json --print-timeout 10m \
+  --output-format json \
   --settings '{"toolPermission":"proceed-in-sandbox","permissions":{"deny":["command(agy)","command(regex:.*/agy)"]}}' \
   > "$run_dir/out-1.json" 2> "$run_dir/err-1.txt"
 ```
@@ -84,7 +85,7 @@ cd "$target_dir" && agy \
   --print="Read and execute $run_dir/brief.md" \
   --disable-slash-commands \
   --sandbox --effort high \
-  --output-format json --print-timeout 10m \
+  --output-format json \
   --settings "$run_dir/ro.json" \
   > "$run_dir/out-1.json" 2> "$run_dir/err-1.txt"
 ```
@@ -99,7 +100,7 @@ cd "$target_dir" && agy \
   --print="Read and execute $run_dir/delta-2.md" \
   --disable-slash-commands \
   --mode=accept-edits --sandbox --effort high \
-  --output-format json --print-timeout 10m \
+  --output-format json \
   --settings '{"toolPermission":"proceed-in-sandbox","permissions":{"deny":["command(agy)","command(regex:.*/agy)"]}}' \
   > "$run_dir/out-2.json" 2> "$run_dir/err-2.txt"
 ```
